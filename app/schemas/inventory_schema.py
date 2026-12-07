@@ -53,6 +53,7 @@ class InventoryNewItemCreate(BaseModel):
     expiration_date: Optional[date] = None
     content: Optional[str] = None
     is_service: bool = False
+    alternatives: list[int] = []
 
 class InventoryNewItemResponse(BaseModel):
     id: int
@@ -88,6 +89,8 @@ class InventoryEditCreate(BaseModel):
     provider_id: int
     content: Optional[str] = None
     is_service: bool = False
+    # None = leave alternatives untouched; list = replace with this set
+    alternatives: Optional[list[int]] = None
 
 class InventoryEditResponse(BaseModel):
     id: int

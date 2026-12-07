@@ -5,6 +5,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from app.schemas.cashcut_schema import CashcutClose
 from app.utils.email_report import send_cashcut_report
 from app.utils.whatsapp_report import send_whatsapp_report
+from app.utils.stock_alerts import fetch_low_stock
 
 router = APIRouter(prefix="/cashcut", tags=["cashcut"])
 
@@ -330,16 +331,8 @@ def close_cashcut(data: CashcutClose, current_user: dict = Depends(get_current_u
         ]
 
         # Fetch low-stock products for the email report
-        cursor.execute("""
-            SELECT p.name, bi.stock, bi.min_stock
-            FROM branch_inventory bi
-            JOIN products p ON p.id = bi.product_id
-            JOIN boxes b    ON b.location_id = bi.location_id
-            WHERE b.id = %s AND bi.active = true AND p.is_service = false AND bi.stock <= bi.min_stock
-            ORDER BY (bi.stock::float / NULLIF(bi.min_stock, 0)) ASC
-            LIMIT 20
-        """, (current_user["box_id"],))
-        low_stock = [{"name": r[0], "stock": r[1], "min_stock": r[2]} for r in cursor.fetchall()]
+        # Low stock considering alternatives, ordered by formula
+        low_stock = fetch_low_stock(cursor, current_user["box_id"])
 
         # Fetch batches expiring within 60 days for the email report
         cursor.execute("""
@@ -520,16 +513,8 @@ def resend_report(cut_id: int, current_user: dict = Depends(get_current_user)):
             for r in cursor.fetchall()
         ]
 
-        cursor.execute("""
-            SELECT p.name, bi.stock, bi.min_stock
-            FROM branch_inventory bi
-            JOIN products p ON p.id = bi.product_id
-            JOIN boxes b    ON b.location_id = bi.location_id
-            WHERE b.id = %s AND bi.active = true AND p.is_service = false AND bi.stock <= bi.min_stock
-            ORDER BY (bi.stock::float / NULLIF(bi.min_stock, 0)) ASC
-            LIMIT 20
-        """, (box_id,))
-        low_stock = [{"name": r[0], "stock": r[1], "min_stock": r[2]} for r in cursor.fetchall()]
+        # Low stock considering alternatives, ordered by formula
+        low_stock = fetch_low_stock(cursor, box_id)
 
         cursor.execute("""
             SELECT p.name, pb.lot, pb.expiration_date, pb.qty,

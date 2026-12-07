@@ -119,11 +119,25 @@ def build_report_html(cut: dict, products: list, expenses: list, low_stock: list
         exp_rows = r("Sin gastos en este período", "")
     expenses_section = _section("Gastos del Periodo", "#d97706", exp_rows)
 
-    # -- Por agotarse --
+    # -- Por agotarse (fórmula primero, ordenado por fórmula) --
+    pad = "padding:4px 6px;" if for_pdf else "padding:6px 10px;"
+    th  = f'{pad}border-bottom:2px solid #e5e7eb;text-align:left;color:#6b7280;font-size:12px;'
+    td  = f'{pad}border-bottom:1px solid #f0f0f0;color:#374151;'
     if low_stock:
-        ls_rows = "".join(
-            r(p["name"], f'{p["stock"]} / {p["min_stock"]}')
-            for p in low_stock
+        def _ls_row(p: dict) -> str:
+            agotado = (p.get("status") == "AGOTADO") or (p["stock"] or 0) <= 0
+            color   = "#dc2626" if agotado else "#d97706"
+            label   = "AGOTADO" if agotado else f'{p["stock"]} / {p["min_stock"]}'
+            return f"""
+        <tr>
+            <td style="{td}">{p.get("formula") or "—"}</td>
+            <td style="{td}">{p["name"]}</td>
+            <td style="{td}text-align:right;font-weight:700;color:{color};">{label}</td>
+        </tr>"""
+        ls_rows = (
+            f'<tr><th style="{th}">Fórmula</th><th style="{th}">Producto</th>'
+            f'<th style="{th}text-align:right;">Stock / Mín.</th></tr>'
+            + "".join(_ls_row(p) for p in low_stock)
         )
     else:
         ls_rows = r("Sin productos por agotarse", "")

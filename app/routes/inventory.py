@@ -4,41 +4,68 @@ import io
 from app.db.connection import get_conn
 from app.core.security.deps import get_current_user
 from app.schemas.inventory_schema import InventoryAdjustmentCreate, InventoryAdjustmentResponse, InventoryNewItemCreate, InventoryNewItemResponse, InventoryRestockCreate,InventoryRestockResponse, InventoryEditCreate, InventoryEditResponse, labListResponse, ProductBatchCreate, ProductBatchEditCreate, ProductBatchEditResponse
+from app.utils.stock_alerts import alternatives_cover_sql, fetch_low_stock
 from decimal import Decimal, ROUND_HALF_UP
 import psycopg2
 
 router = APIRouter(prefix="/inventory", tags=["inventory"])
 
-# Connectors that stay lowercase when they appear between words (Spanish)
-_CONNECTORS = {"o", "y"}
 
-def normalize_method(method: str) -> str:
-    """Title-case each word in a via/method string, keeping 'o'/'y' connectors lowercase.
+def _alt_group(cursor, product_id: int) -> set[int]:
+    """The product plus every product registered as its alternative.
+    Groups are stored as complete cliques, so this is the whole group."""
+    cursor.execute("SELECT alternative_id FROM product_alternatives WHERE product_id = %s", (product_id,))
+    return {product_id} | {r[0] for r in cursor.fetchall()}
 
-    Examples:
-        'oral'                      -> 'Oral'
-        'INTRAVENOSA'               -> 'Intravenosa'
-        'intramuscular o intravenosa' -> 'Intramuscular o Intravenosa'
-        'N/A'                       -> 'N/A'   (all-caps acronyms preserved)
-    """
-    if not method or not method.strip():
-        return method
-    words = method.strip().split()
-    result = []
-    for i, word in enumerate(words):
-        bare   = word.rstrip(".,;:")
-        suffix = word[len(bare):]
-        lower  = bare.lower()
-        if lower in _CONNECTORS and i > 0:
-            result.append(lower + suffix)
-        else:
-            # Preserve all-caps acronyms (e.g. N/A: alpha chars "NA" are all uppercase)
-            alpha = "".join(c for c in bare if c.isalpha())
-            if alpha and alpha == alpha.upper() and len(alpha) > 1:
-                result.append(word)
-            else:
-                result.append(bare.capitalize() + suffix)
-    return " ".join(result)
+
+def _write_group(cursor, members: set[int]) -> None:
+    """Stores every pair (both directions) so all members are alternatives of each other."""
+    for a in members:
+        for b in members:
+            if a != b:
+                cursor.execute("""
+                    INSERT INTO product_alternatives (product_id, alternative_id)
+                    VALUES (%s, %s) ON CONFLICT DO NOTHING
+                """, (a, b))
+
+
+def _detach(cursor, product_ids: set[int]) -> None:
+    if product_ids:
+        cursor.execute("""
+            DELETE FROM product_alternatives
+            WHERE product_id = ANY(%s) OR alternative_id = ANY(%s)
+        """, (list(product_ids), list(product_ids)))
+
+
+def set_product_alternatives(cursor, product_id: int, alternative_ids: list[int]) -> None:
+    """Replace the alternatives of a product. Alternatives are transitive groups:
+    if A~B and B~C then A~C. Adding a product that already has alternatives
+    merges both groups. Products removed from the list leave the group; if the
+    list is emptied, only this product leaves and the rest stay together."""
+    selected = {int(i) for i in alternative_ids if int(i) != product_id}
+
+    if selected:
+        cursor.execute("SELECT id FROM products WHERE id = ANY(%s) AND active = true", (list(selected),))
+        missing = selected - {r[0] for r in cursor.fetchall()}
+        if missing:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail=f"Productos alternos no encontrados: {sorted(missing)}")
+
+    old_group = _alt_group(cursor, product_id)
+
+    if not selected:
+        # Only this product leaves; the others remain alternatives of each other
+        _detach(cursor, {product_id})
+        return
+
+    new_group = {product_id} | selected
+    for alt_id in selected:
+        new_group |= _alt_group(cursor, alt_id)
+
+    removed = old_group - new_group
+    _detach(cursor, removed | new_group)
+    _write_group(cursor, new_group)
+
 
 #This route is for searching products in the inventory, it allows searching by name, formula or barcode, and also filtering by low stock. It returns a list of products with their details.
 @router.get("/search")
@@ -85,9 +112,15 @@ def search(query: str = "", low_stock: bool = False, offset: int = 0, current_us
         params = [box_id, f"%{query}%", f"%{query}%", f"%{query}%"]
 
         if low_stock:
-            sql += " AND COALESCE(bi.stock, 0) <= COALESCE(bi.min_stock, 0)"
-
-        sql += " ORDER BY p.name LIMIT 10 OFFSET %s"
+            # Same rule as reports: low only if no alternative is above its minimum
+            sql += f"""
+                AND p.is_service = false
+                AND COALESCE(bi.stock, 0) <= COALESCE(bi.min_stock, 0)
+                AND NOT {alternatives_cover_sql("p.id", "loc.location_id")}
+            """
+            sql += " ORDER BY LOWER(COALESCE(NULLIF(TRIM(p.formula), ''), 'zzz')), LOWER(p.name) LIMIT 10 OFFSET %s"
+        else:
+            sql += " ORDER BY p.name LIMIT 10 OFFSET %s"
         params.append(offset)
 
         cursor.execute(sql, params)
@@ -427,6 +460,9 @@ def create_inventory(data: InventoryNewItemCreate, current_user: dict = Depends(
             provider_id, location_id, box_id, user_id, data.content
         ))
 
+        if data.alternatives:
+            set_product_alternatives(cursor, product_row[0], data.alternatives)
+
         conn.commit()
 
         return InventoryNewItemResponse(
@@ -567,6 +603,9 @@ def edit_inventory(data: InventoryEditCreate, current_user: dict = Depends(get_c
         history_row = cursor.fetchone()
         if history_row is None:
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Error al registrar el historial de edición")
+
+        if data.alternatives is not None:
+            set_product_alternatives(cursor, data.product_id, data.alternatives)
 
         conn.commit()
         return InventoryEditResponse(
@@ -799,9 +838,48 @@ def search_batches(query: str = "", current_user: dict = Depends(get_current_use
         conn.close()
 
 
+@router.get("/alternatives/{product_id}")
+def get_alternatives(product_id: int, current_user: dict = Depends(get_current_user)):
+    """Returns the registered alternatives of a product with their stock at this branch."""
+    conn = get_conn()
+    if conn is None:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Error al conectar a la base de datos")
+    cursor = conn.cursor()
+    try:
+        box_id = current_user["box_id"]
+        cursor.execute("""
+            SELECT p.id, p.name, p.formula, p.lab_name, p.content,
+                   COALESCE(bi.stock, 0), COALESCE(bi.min_stock, 0)
+            FROM product_alternatives pa
+            JOIN products p ON p.id = pa.alternative_id AND p.active = true
+            CROSS JOIN (SELECT location_id FROM boxes WHERE id = %s) AS loc
+            LEFT JOIN branch_inventory bi ON bi.product_id = p.id AND bi.location_id = loc.location_id
+            WHERE pa.product_id = %s
+            ORDER BY LOWER(COALESCE(p.formula, '')), LOWER(p.name)
+        """, (box_id, product_id))
+        return [
+            {
+                "id":        r[0],
+                "name":      r[1],
+                "formula":   r[2],
+                "lab_name":  r[3],
+                "content":   r[4],
+                "stock":     r[5],
+                "min_stock": r[6],
+            }
+            for r in cursor.fetchall()
+        ]
+    except psycopg2.Error as e:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Error de base de datos: {e}")
+    finally:
+        cursor.close()
+        conn.close()
+
+
 @router.get("/export/low-stock")
 def export_low_stock(current_user: dict = Depends(get_current_user)):
-    """Returns an Excel file with all low-stock products for this branch."""
+    """Returns an Excel file with all low-stock products for this branch,
+    considering alternatives, with Formula as the first column and sort key."""
     import openpyxl
     from openpyxl.styles import Font, PatternFill, Alignment
 
@@ -810,19 +888,9 @@ def export_low_stock(current_user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Error al conectar a la base de datos")
     cursor = conn.cursor()
     try:
-        box_id = current_user["box_id"]
-        cursor.execute("""
-            SELECT p.name, p.formula, p.lab_name, s.name,
-                   bi.stock, bi.min_stock, bi.price_sell, p.cost
-            FROM branch_inventory bi
-            JOIN products p  ON p.id  = bi.product_id
-            JOIN boxes b     ON b.location_id = bi.location_id
-            LEFT JOIN sections s ON s.id = bi.section_id
-            WHERE b.id = %s AND bi.active = true AND p.is_service = false
-              AND bi.stock <= bi.min_stock
-            ORDER BY (bi.stock::float / NULLIF(bi.min_stock, 0)) ASC
-        """, (box_id,))
-        rows = cursor.fetchall()
+        items = fetch_low_stock(cursor, current_user["box_id"])
+    except psycopg2.Error as e:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Error de base de datos: {e}")
     finally:
         cursor.close()
         conn.close()
@@ -833,7 +901,8 @@ def export_low_stock(current_user: dict = Depends(get_current_user)):
 
     header_font = Font(bold=True, color="FFFFFF")
     header_fill = PatternFill("solid", fgColor="1E3A5F")
-    headers = ["Producto", "Fórmula", "Laboratorio", "Sección", "Stock actual", "Stock mínimo", "Precio venta", "Costo compra"]
+    headers = ["Fórmula", "Producto", "Laboratorio", "Sección", "Estado", "Stock actual",
+               "Stock mínimo", "Alternos", "Precio venta", "Costo compra"]
     for col, h in enumerate(headers, 1):
         cell = ws.cell(row=1, column=col, value=h)
         cell.font = header_font
@@ -843,13 +912,18 @@ def export_low_stock(current_user: dict = Depends(get_current_user)):
     warn_fill = PatternFill("solid", fgColor="FEF3C7")
     danger_fill = PatternFill("solid", fgColor="FEE2E2")
 
-    for r, row in enumerate(rows, 2):
-        stock, min_stock = row[4], row[5]
-        fill = danger_fill if stock == 0 else warn_fill
-        for col, val in enumerate(row, 1):
+    for r, it in enumerate(items, 2):
+        values = [
+            it["formula"], it["name"], it["lab_name"], it["section_name"], it["status"],
+            it["stock"], it["min_stock"], it["alternatives"],
+            float(it["price_sell"] or 0), float(it["cost"] or 0),
+        ]
+        fill = danger_fill if it["status"] == "AGOTADO" else warn_fill
+        for col, val in enumerate(values, 1):
             cell = ws.cell(row=r, column=col, value=val)
             cell.fill = fill
 
+    ws.freeze_panes = "A2"
     for col in ws.columns:
         max_len = max((len(str(c.value or "")) for c in col), default=10)
         ws.column_dimensions[col[0].column_letter].width = min(max_len + 4, 40)
