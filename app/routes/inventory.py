@@ -67,6 +67,37 @@ def set_product_alternatives(cursor, product_id: int, alternative_ids: list[int]
     _write_group(cursor, new_group)
 
 
+# Connectors that stay lowercase when they appear between words (Spanish)
+_CONNECTORS = {"o", "y"}
+
+def normalize_method(method: str) -> str:
+    """Title-case each word in a via/method string, keeping 'o'/'y' connectors lowercase.
+
+    Examples:
+        'oral'                      -> 'Oral'
+        'INTRAVENOSA'               -> 'Intravenosa'
+        'intramuscular o intravenosa' -> 'Intramuscular o Intravenosa'
+        'N/A'                       -> 'N/A'   (all-caps acronyms preserved)
+    """
+    if not method or not method.strip():
+        return method
+    words = method.strip().split()
+    result = []
+    for i, word in enumerate(words):
+        bare   = word.rstrip(".,;:")
+        suffix = word[len(bare):]
+        lower  = bare.lower()
+        if lower in _CONNECTORS and i > 0:
+            result.append(lower + suffix)
+        else:
+            # Preserve all-caps acronyms (e.g. N/A: alpha chars "NA" are all uppercase)
+            alpha = "".join(c for c in bare if c.isalpha())
+            if alpha and alpha == alpha.upper() and len(alpha) > 1:
+                result.append(word)
+            else:
+                result.append(bare.capitalize() + suffix)
+    return " ".join(result)
+
 #This route is for searching products in the inventory, it allows searching by name, formula or barcode, and also filtering by low stock. It returns a list of products with their details.
 @router.get("/search")
 def search(query: str = "", low_stock: bool = False, offset: int = 0, current_user: dict = Depends(get_current_user)):
